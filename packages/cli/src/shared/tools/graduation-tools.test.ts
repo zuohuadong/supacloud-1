@@ -886,3 +886,58 @@ test("ship preflight reports a read-only deploy plan without writing", async () 
     expect(payload.plan.static.local_tree_sha256).toMatch(/^[a-f0-9]{64}$/u);
     expect(writes.every((entry) => entry.startsWith("GET "))).toBe(true);
 });
+
+test("ship preflight explains an unbound frontend instead of comparing the wrong site", async () => {
+    const dir = await makeTempDir("supacloud-plan-unbound-");
+    await mkdir(join(dir, "dist"), { recursive: true });
+    await writeFile(join(dir, "dist", "index.html"), "<!doctype html><title>staging</title>");
+    await writeFile(join(dir, "supacloud.json"), JSON.stringify({
+        frontend: { id: "staging-site", outputDirectory: "dist" },
+        context: { environments: { production: { project_ref: "prod", frontend_id: "production-site" } } },
+        backend: {
+            migrationsRoot: "supacloud/fa/migrations",
+            functionsRoot: "supacloud/fa/functions",
+            functions: [],
+            schedules: [],
+        },
+    }));
+    await mkdir(join(dir, "supacloud", "fa", "migrations"), { recursive: true });
+    await mkdir(join(dir, "supacloud", "fa", "functions"), { recursive: true });
+
+    const previousEnv = process.env["SUPACLOUD_ENV"];
+    process.env["SUPACLOUD_ENV"] = "production";
+    const seen: string[] = [];
+    const http = {
+        get: async (path: string) => {
+            seen.push(path);
+            if (path.includes("/frontend/deployments/production-site/active-release")) {
+                return { ok: false, status: 404, data: null };
+            }
+            if (path.endsWith("/function-releases")) {
+                return { ok: true, status: 200, data: { project_ref: "prod", active_release_id: null, functions: [] } };
+            }
+            if (path.endsWith("/scheduled-functions")) {
+                return { ok: true, status: 200, data: { project_ref: "prod", schedules: [] } };
+            }
+            return { ok: false, status: 404, data: null };
+        },
+        post: async () => ({ ok: false, status: 500, data: null }),
+    } as unknown as HttpTransport;
+
+    try {
+        const tools = captureGraduationTools({ cwd: dir, projectRef: "prod", http });
+        const response = await tools.ship!.callback({ action: "preflight", cwd: dir, ref: "prod", format: "json" });
+        const payload = JSON.parse(response.content[0]!.text) as {
+            plan: { static: { deployment_id: string; state: string; reason?: string; upload: string } };
+        };
+        // The environment binding wins over the top-level frontend id.
+        expect(seen.some((path) => path.includes("/frontend/deployments/production-site/"))).toBe(true);
+        expect(payload.plan.static.deployment_id).toBe("production-site");
+        expect(payload.plan.static.state).toBe("unreadable");
+        expect(payload.plan.static.upload).toBe("unknown");
+        expect(payload.plan.static.reason).toContain("context.environments.<env>.frontend_id");
+    } finally {
+        if (previousEnv === undefined) delete process.env["SUPACLOUD_ENV"];
+        else process.env["SUPACLOUD_ENV"] = previousEnv;
+    }
+});
